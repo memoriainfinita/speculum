@@ -3,7 +3,9 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 public class LauncherForm : Form
@@ -16,6 +18,17 @@ public class LauncherForm : Form
     {
         SendMessage(tb.Handle, EM_SETCUEBANNER, IntPtr.Zero, example);
     }
+
+    // Ctrl+C is how scrcpy is asked to close cleanly on Windows: it finishes the file being
+    // recorded and puts the phone settings back, which killing the process does not.
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AttachConsole(uint processId);
+    [DllImport("kernel32.dll")]
+    private static extern bool FreeConsole();
+    [DllImport("kernel32.dll")]
+    private static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);
+    [DllImport("kernel32.dll")]
+    private static extern bool GenerateConsoleCtrlEvent(uint ctrlEvent, uint processGroupId);
 
     private ToolTip toolTip;
 
@@ -81,6 +94,13 @@ public class LauncherForm : Form
     // another terminal or another window of this app. It is only stopped on exit if this
     // session started it, so the system is left as it was found.
     private bool adbWasAlreadyRunning;
+
+    // The scrcpy started from this window, while it runs, and the file it records to.
+    private Process session;
+    private string recordingFile;
+    // The scrcpy that was asked to close and has not: the next Stop forces it.
+    private int stopAskedFor;
+    private bool busy;
 
     public LauncherForm()
     {
@@ -162,7 +182,14 @@ public class LauncherForm : Form
         pnlBottom.Controls.Add(btnStart);
 
         btnStop = new Button { Text = "Stop scrcpy", Location = new Point(130, 0), Size = new Size(120, actionBar) };
-        btnStop.Click += (s, e) => Stop();
+        btnStop.Click += async (s, e) =>
+        {
+            try { await Stop(); }
+            catch (Exception ex) { Log("ERROR closing scrcpy: " + ex.Message); }
+            if (IsDisposed) return;
+            btnStop.Enabled = true;
+            btnStart.Enabled = !busy;
+        };
         pnlBottom.Controls.Add(btnStop);
 
         // Status sits next to the buttons whose effect it reports, not in a corner of its
@@ -178,7 +205,7 @@ public class LauncherForm : Form
         pnlBottom.Controls.Add(lblStatus);
 
         btnRefresh = new Button { Text = "Refresh", Location = new Point(490, 3), Size = new Size(110, 26), Anchor = AnchorStyles.Top | AnchorStyles.Right };
-        btnRefresh.Click += (s, e) => RefreshStatus();
+        btnRefresh.Click += async (s, e) => await Busy(RefreshStatus);
         pnlBottom.Controls.Add(btnRefresh);
 
         lblLog = new Label { Text = "Log — drag the divider above to make it taller", Location = new Point(0, 40), AutoSize = true, ForeColor = SystemColors.GrayText };
@@ -205,12 +232,12 @@ public class LauncherForm : Form
         // Called last: the strip's controls have to exist before they can be given one.
         SetUpTooltips();
 
-        Load += (s, e) =>
+        Load += async (s, e) =>
         {
             // Before RefreshStatus(), which queries adb and would therefore start it.
             adbWasAlreadyRunning = Process.GetProcessesByName("adb").Length > 0;
             MigrateLegacyRecordingsFolder();
-            RefreshStatus();
+            await Busy(RefreshStatus);
         };
 
         FormClosing += (s, e) => StopAdbIfWeStartedIt();
@@ -250,7 +277,7 @@ public class LauncherForm : Form
         rbWifi = new RadioButton { Text = "WiFi", Location = new Point(10, 51), AutoSize = true };
 
         btnConnectWifi = new Button { Text = "Pair over WiFi (uses USB)", Location = new Point(10, 79), Size = new Size(260, 26) };
-        btnConnectWifi.Click += (s, e) => ConnectWifi();
+        btnConnectWifi.Click += async (s, e) => await Busy(ConnectWifi);
         btnLowLatencyPreset = new Button { Text = "Preset: low-latency WiFi", Location = new Point(10, 109), Size = new Size(260, 26) };
         btnLowLatencyPreset.Click += (s, e) => ApplyLowLatencyPreset();
 
@@ -277,9 +304,9 @@ public class LauncherForm : Form
         var grpAdb = new GroupBox { Text = "adb server", Location = new Point(6, 194), Size = new Size(560, 95) };
 
         btnRestartAdb = new Button { Text = "Restart ADB", Location = new Point(10, 25), Size = new Size(130, 30) };
-        btnRestartAdb.Click += (s, e) => RestartAdb();
+        btnRestartAdb.Click += async (s, e) => await Busy(RestartAdb);
         btnStopAdb = new Button { Text = "Stop ADB", Location = new Point(150, 25), Size = new Size(130, 30) };
-        btnStopAdb.Click += (s, e) => StopAdb();
+        btnStopAdb.Click += async (s, e) => await Busy(StopAdb);
         grpAdb.Controls.Add(btnRestartAdb); grpAdb.Controls.Add(btnStopAdb);
 
         var lblAdbNote = new Label
@@ -493,7 +520,7 @@ public class LauncherForm : Form
         var lblRf = new Label { Text = "Format:", Location = new Point(10, 58), AutoSize = true };
         cmbRecordFormat = NewCombo(new[] { "mp4", "mkv", "m4a", "mka", "opus", "aac", "flac", "wav" }, new Point(75, 55), 100);
         var lblRo = new Label { Text = "Orientation:", Location = new Point(210, 58), AutoSize = true };
-        cmbRecordOrientation = NewCombo(new[] { "0", "90", "180", "270", "flip0", "flip90", "flip180", "flip270" }, new Point(295, 55), 120);
+        cmbRecordOrientation = NewCombo(new[] { "0", "90", "180", "270" }, new Point(295, 55), 120);
         grp.Controls.Add(lblRf); grp.Controls.Add(cmbRecordFormat);
         grp.Controls.Add(lblRo); grp.Controls.Add(cmbRecordOrientation);
 
@@ -581,7 +608,7 @@ public class LauncherForm : Form
         });
         cmbTools.SelectedIndex = 0;
         btnRunTool = new Button { Text = "Run", Location = new Point(440, 83), Size = new Size(100, 25) };
-        btnRunTool.Click += (s, e) => RunTool();
+        btnRunTool.Click += async (s, e) => await Busy(RunTool);
         grpOther.Controls.Add(lblTools); grpOther.Controls.Add(cmbTools); grpOther.Controls.Add(btnRunTool);
 
         pnl.Controls.Add(grpOther);
@@ -728,9 +755,9 @@ public class LauncherForm : Form
         Tip(cbRecord, "Saves the session to a file named with the date and time, in the Recordings "
             + "folder next to the .exe. The mirror window still works as usual while it records.",
             "-r");
-        Tip(cmbRecordFormat, "Format of the recorded file. By default it follows the .mp4 extension "
-            + "of the automatic name. The audio-only ones (m4a, opus, flac, wav) need video "
-            + "disabled on the Video tab.", "--record-format");
+        Tip(cmbRecordFormat, "Format of the recorded file, mp4 by default. The audio-only ones (m4a, "
+            + "mka, opus, aac, flac, wav) need video disabled on the Video tab, and aac, flac and "
+            + "wav need their codec on the Audio tab ('raw' for wav).", "--record-format");
         Tip(cmbRecordOrientation, "Rotation baked into the recorded file. It does not affect what "
             + "you see on screen, only what ends up saved.", "--record-orientation");
         Tip(txtTimeLimit, "Stops the session automatically after this many seconds, recording or "
@@ -757,11 +784,12 @@ public class LauncherForm : Form
         Tip(cbKeepActive, "Keeps the phone from going idle by pretending there is activity, even "
             + "with the screen off.", "--keep-active");
         Tip(cmbKeyboard, "How key presses reach the phone.\r\n'sdk' is the normal one and what you "
-            + "want. 'uhid' and 'aoa' pretend to be a physical keyboard, which fixes layout problems "
-            + "but needs the phone to accept it.", "--keyboard");
+            + "want. 'uhid' pretends to be a physical keyboard, which fixes layout problems but needs "
+            + "the phone to accept it. 'aoa' does the same in OTG mode, the only place where it works "
+            + "on Windows.", "--keyboard");
         Tip(cmbMouse, "How clicks and mouse movement reach the phone.\r\n'sdk' is the normal one. "
-            + "'uhid' and 'aoa' pretend to be a physical mouse and give you a pointer on the phone "
-            + "itself.", "--mouse");
+            + "'uhid' pretends to be a physical mouse and gives you a pointer on the phone itself. "
+            + "'aoa' does the same in OTG mode, the only place where it works on Windows.", "--mouse");
         Tip(cmbGamepad, "Forwards a controller plugged into the PC to the phone. Requires a "
             + "controller to actually be connected; 'disabled' is the default.", "--gamepad");
         Tip(cmbVerbosity, "How much technical detail scrcpy prints into the log. Raise it to 'debug' "
@@ -786,7 +814,8 @@ public class LauncherForm : Form
         // --- Outside the tabs ---
         Tip(btnStart, "Launches the mirror with everything set on the tabs. The exact command is "
             + "written to the log, so you can always see what was actually run.");
-        Tip(btnStop, "Closes the running scrcpy. Does not touch the adb server or the phone.");
+        Tip(btnStop, "Asks the running scrcpy to close, so a recording is finished properly. If it does "
+            + "not answer, pressing it again forces it. Does not touch the adb server.");
         Tip(btnRefresh, "Asks adb which devices are connected and updates the status. Starts the "
             + "adb server if it is not already running.");
         Tip(txtLog, "What this app and scrcpy have to say: the command launched, the devices found, "
@@ -818,6 +847,9 @@ public class LauncherForm : Form
         txtCameraFps.Text = ""; txtCameraAr.Text = ""; txtCameraZoom.Text = "";
         cbCameraHighSpeed.Checked = false; cbCameraTorch.Checked = false;
 
+        cbRecord.Checked = false; cbShowTouches.Checked = false; cbStayAwake.Checked = false;
+        rbNormal.Checked = true;
+
         txtExtra.Text = "";
         Log("Every option reset, on all tabs except the connection.");
     }
@@ -833,9 +865,40 @@ public class LauncherForm : Form
 
     private void Log(string text)
     {
+        // What scrcpy and adb answer arrives later, when the window may be gone.
+        if (IsDisposed || txtLog.IsDisposed) return;
+        // A long session with the FPS counter on writes a line per second: keep the last part.
+        if (txtLog.TextLength > 200000) txtLog.Text = txtLog.Text.Substring(txtLog.TextLength - 100000);
         txtLog.AppendText(text.TrimEnd() + Environment.NewLine);
         txtLog.SelectionStart = txtLog.Text.Length;
         txtLog.ScrollToCaret();
+    }
+
+    // The slow orders (adb, the questions to scrcpy) run outside the interface thread, one at a
+    // time: meanwhile the window answers, and what would get in their way is disabled.
+    private async Task Busy(Func<Task> work)
+    {
+        if (busy) return;
+        busy = true;
+        SetBusy(true);
+        try { await work(); }
+        catch (Exception ex) { Log("ERROR: " + ex.Message); }
+        finally
+        {
+            busy = false;
+            if (!IsDisposed) SetBusy(false);
+        }
+    }
+
+    private void SetBusy(bool on)
+    {
+        foreach (var b in new[] { btnStart, btnRefresh, btnConnectWifi, btnRestartAdb, btnStopAdb, btnRunTool }) b.Enabled = !on;
+        UseWaitCursor = on;
+    }
+
+    private static Task<string> RunCommand(string exe, string args, int timeoutMs = 15000)
+    {
+        return Task.Run(() => RunCommandSync(exe, args, timeoutMs));
     }
 
     // Looks for an executable in the system PATH. Returns null if it is not there.
@@ -874,7 +937,7 @@ public class LauncherForm : Form
         return false;
     }
 
-    private string RunCommandSync(string exe, string args, int timeoutMs = 15000)
+    private static string RunCommandSync(string exe, string args, int timeoutMs = 15000)
     {
         try
         {
@@ -894,7 +957,11 @@ public class LauncherForm : Form
             // stdout to the end while stderr is never drained blocks the child as soon as
             // it fills the pipe buffer (~4 KB) and neither side moves on. It showed up
             // with long outputs such as --list-apps.
-            var output = new System.Text.StringBuilder();
+            // scrcpy writes in UTF-8; adb passes on what the phone says, UTF-8 too.
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
+
+            var output = new StringBuilder();
             using (var p = new Process())
             using (var doneOut = new System.Threading.ManualResetEvent(false))
             using (var doneErr = new System.Threading.ManualResetEvent(false))
@@ -955,8 +1022,23 @@ public class LauncherForm : Form
         }
     }
 
+    // One argument as Windows programs read it: in quotes when it has spaces or quotes, with
+    // the quotes in it, and the backslashes before them, escaped.
+    private static string Quote(string value)
+    {
+        if (value != "" && value.IndexOfAny(new[] { ' ', '\t', '"' }) < 0) return value;
+        string escaped = Regex.Replace(value, "(\\\\*)\"", "$1$1\\\"");
+        return "\"" + Regex.Replace(escaped, "(\\\\+)$", "$1$1") + "\"";
+    }
+
+    private static string Value(TextBox tb)
+    {
+        return Quote(tb.Text.Trim());
+    }
+
     private string BuildFlags()
     {
+        recordingFile = null;
         var parts = new System.Collections.Generic.List<string>();
 
         if (rbUsb.Checked) parts.Add("-d");
@@ -973,19 +1055,23 @@ public class LauncherForm : Form
         {
             string dir = RecordingsDir();
             Directory.CreateDirectory(dir);
-            string file = Path.Combine(dir, "scrcpy_" + DateTime.Now.ToString("yyyy-MM-dd_HHmmss") + ".mp4");
-            parts.Add("-r \"" + file + "\"");
+            string format = ComboValue(cmbRecordFormat);
+            recordingFile = Path.Combine(dir, "scrcpy_" + DateTime.Now.ToString("yyyy-MM-dd_HHmmss") + "." + (format == "" ? "mp4" : format));
+            parts.Add("-r " + Quote(recordingFile));
+            // Only with a recording: on their own scrcpy refuses the first and ignores the second.
+            if (format != "") parts.Add("--record-format=" + format);
+            if (ComboValue(cmbRecordOrientation) != "") parts.Add("--record-orientation=" + ComboValue(cmbRecordOrientation));
         }
 
         // Advanced video
         if (cbNoVideo.Checked) parts.Add("--no-video");
         if (cbNoVideoPlayback.Checked) parts.Add("--no-video-playback");
-        if (txtMaxSize.Text.Trim() != "") parts.Add("-m " + txtMaxSize.Text.Trim());
-        if (txtBitrate.Text.Trim() != "") parts.Add("-b " + txtBitrate.Text.Trim());
-        if (txtMaxFps.Text.Trim() != "") parts.Add("--max-fps " + txtMaxFps.Text.Trim());
+        if (txtMaxSize.Text.Trim() != "") parts.Add("-m " + Value(txtMaxSize));
+        if (txtBitrate.Text.Trim() != "") parts.Add("-b " + Value(txtBitrate));
+        if (txtMaxFps.Text.Trim() != "") parts.Add("--max-fps " + Value(txtMaxFps));
         if (ComboValue(cmbVideoCodec) != "") parts.Add("--video-codec=" + ComboValue(cmbVideoCodec));
         if (ComboValue(cmbVideoSource) != "") parts.Add("--video-source=" + ComboValue(cmbVideoSource));
-        if (txtCrop.Text.Trim() != "") parts.Add("--crop " + txtCrop.Text.Trim());
+        if (txtCrop.Text.Trim() != "") parts.Add("--crop " + Value(txtCrop));
         if (ComboValue(cmbDisplayOrientation) != "") parts.Add("--display-orientation=" + ComboValue(cmbDisplayOrientation));
 
         // Advanced audio
@@ -994,7 +1080,7 @@ public class LauncherForm : Form
         if (cbAudioDup.Checked) parts.Add("--audio-dup");
         if (ComboValue(cmbAudioSource) != "") parts.Add("--audio-source=" + ComboValue(cmbAudioSource));
         if (ComboValue(cmbAudioCodec) != "") parts.Add("--audio-codec=" + ComboValue(cmbAudioCodec));
-        if (txtAudioBitrate.Text.Trim() != "") parts.Add("--audio-bit-rate=" + txtAudioBitrate.Text.Trim());
+        if (txtAudioBitrate.Text.Trim() != "") parts.Add("--audio-bit-rate=" + Value(txtAudioBitrate));
 
         // Advanced control
         if (cbOtg.Checked) parts.Add("--otg");
@@ -1007,36 +1093,32 @@ public class LauncherForm : Form
         if (ComboValue(cmbGamepad) != "") parts.Add("--gamepad=" + ComboValue(cmbGamepad));
 
         // Other
-        if (txtTimeLimit.Text.Trim() != "") parts.Add("--time-limit=" + txtTimeLimit.Text.Trim());
+        if (txtTimeLimit.Text.Trim() != "") parts.Add("--time-limit=" + Value(txtTimeLimit));
         if (ComboValue(cmbVerbosity) != "") parts.Add("-V " + ComboValue(cmbVerbosity));
         if (cbPrintFps.Checked) parts.Add("--print-fps");
         if (cbNoClipboardSync.Checked) parts.Add("--no-clipboard-autosync");
         if (cbKillAdbOnClose.Checked) parts.Add("--kill-adb-on-close");
 
         // Window
-        if (txtWindowX.Text.Trim() != "") parts.Add("--window-x=" + txtWindowX.Text.Trim());
-        if (txtWindowY.Text.Trim() != "") parts.Add("--window-y=" + txtWindowY.Text.Trim());
-        if (txtWindowWidth.Text.Trim() != "") parts.Add("--window-width=" + txtWindowWidth.Text.Trim());
-        if (txtWindowHeight.Text.Trim() != "") parts.Add("--window-height=" + txtWindowHeight.Text.Trim());
-        if (txtWindowTitle.Text.Trim() != "") parts.Add("--window-title=\"" + txtWindowTitle.Text.Trim() + "\"");
+        if (txtWindowX.Text.Trim() != "") parts.Add("--window-x=" + Value(txtWindowX));
+        if (txtWindowY.Text.Trim() != "") parts.Add("--window-y=" + Value(txtWindowY));
+        if (txtWindowWidth.Text.Trim() != "") parts.Add("--window-width=" + Value(txtWindowWidth));
+        if (txtWindowHeight.Text.Trim() != "") parts.Add("--window-height=" + Value(txtWindowHeight));
+        if (txtWindowTitle.Text.Trim() != "") parts.Add("--window-title=" + Value(txtWindowTitle));
         if (cbNoWindow.Checked) parts.Add("--no-window");
 
-        // Recording
-        if (ComboValue(cmbRecordFormat) != "") parts.Add("--record-format=" + ComboValue(cmbRecordFormat));
-        if (ComboValue(cmbRecordOrientation) != "") parts.Add("--record-orientation=" + ComboValue(cmbRecordOrientation));
-
         // Apps and displays
-        if (txtStartApp.Text.Trim() != "") parts.Add("--start-app=" + txtStartApp.Text.Trim());
-        if (txtNewDisplay.Text.Trim() != "") parts.Add("--new-display=" + txtNewDisplay.Text.Trim());
-        else if (txtDisplayId.Text.Trim() != "") parts.Add("--display-id=" + txtDisplayId.Text.Trim());
+        if (txtStartApp.Text.Trim() != "") parts.Add("--start-app=" + Value(txtStartApp));
+        if (txtNewDisplay.Text.Trim() != "") parts.Add("--new-display=" + Value(txtNewDisplay));
+        else if (txtDisplayId.Text.Trim() != "") parts.Add("--display-id=" + Value(txtDisplayId));
 
         // Camera
-        if (txtCameraId.Text.Trim() != "") parts.Add("--camera-id=" + txtCameraId.Text.Trim());
+        if (txtCameraId.Text.Trim() != "") parts.Add("--camera-id=" + Value(txtCameraId));
         if (ComboValue(cmbCameraFacing) != "") parts.Add("--camera-facing=" + ComboValue(cmbCameraFacing));
-        if (txtCameraSize.Text.Trim() != "") parts.Add("--camera-size=" + txtCameraSize.Text.Trim());
-        if (txtCameraFps.Text.Trim() != "") parts.Add("--camera-fps=" + txtCameraFps.Text.Trim());
-        if (txtCameraAr.Text.Trim() != "") parts.Add("--camera-ar=" + txtCameraAr.Text.Trim());
-        if (txtCameraZoom.Text.Trim() != "") parts.Add("--camera-zoom=" + txtCameraZoom.Text.Trim());
+        if (txtCameraSize.Text.Trim() != "") parts.Add("--camera-size=" + Value(txtCameraSize));
+        if (txtCameraFps.Text.Trim() != "") parts.Add("--camera-fps=" + Value(txtCameraFps));
+        if (txtCameraAr.Text.Trim() != "") parts.Add("--camera-ar=" + Value(txtCameraAr));
+        if (txtCameraZoom.Text.Trim() != "") parts.Add("--camera-zoom=" + Value(txtCameraZoom));
         if (cbCameraHighSpeed.Checked) parts.Add("--camera-high-speed");
         if (cbCameraTorch.Checked) parts.Add("--camera-torch");
 
@@ -1062,14 +1144,100 @@ public class LauncherForm : Form
     // Returns the reason why it cannot be launched, or null if everything is fine.
     private string BlockingReason()
     {
+        bool camera = ComboValue(cmbVideoSource) == "camera" || CameraConfigured();
+        bool otg = cbOtg.Checked;
+        bool recording = cbRecord.Checked;
+        bool noPlayback = cbNoVideo.Checked || cbNoVideoPlayback.Checked || cbNoWindow.Checked;
+        // Neither shown nor recorded: scrcpy turns the capture off by itself.
+        bool noVideo = cbNoVideo.Checked || (noPlayback && !recording);
+        bool noAudio = cbNoAudio.Checked || (cbNoAudioPlayback.Checked && !recording);
+        string keyboard = ComboValue(cmbKeyboard), mouse = ComboValue(cmbMouse), gamepad = ComboValue(cmbGamepad);
+        string displayId = txtDisplayId.Text.Trim();
+        string videoCodec = ComboValue(cmbVideoCodec), audioCodec = ComboValue(cmbAudioCodec);
+
+        // The same rules scrcpy checks before starting (validate_args in its app/src/cli.c),
+        // said with the names of this window.
         if (HasText(txtNewDisplay) && HasText(txtDisplayId))
             return "'New display' and 'existing display (id)' cannot be used at the same time. "
                  + "Clear one of the two on the 'Window' tab.";
-
         if (HasText(txtCameraId) && ComboValue(cmbCameraFacing) != "")
             return "'Camera id' and 'Facing' cannot be used at the same time. Clear one of the two "
                  + "in the camera group on the 'Video' tab.";
 
+        if (otg)
+        {
+            string with = Checked(rbReadOnly, cbRecord, cbShowTouches, cbStayAwake, cbTurnScreenOff, cbPowerOffOnClose);
+            if (with != null) return "OTG mode only sends keyboard and mouse, so it cannot be used with '" + with + "'.";
+            if (camera) return "OTG mode has no image, so it cannot be used with the camera.";
+            if (displayId != "" && displayId != "0") return "OTG mode has no image, so it cannot be used with an existing display.";
+            if (keyboard == "sdk" || keyboard == "uhid" || mouse == "sdk" || mouse == "uhid" || gamepad == "uhid")
+                return "in OTG mode the keyboard, the mouse and the gamepad can only be 'aoa' or 'disabled'.";
+            if (keyboard == "disabled" && mouse == "disabled" && gamepad != "aoa")
+                return "in OTG mode with the keyboard, the mouse and the gamepad disabled there is nothing left to do.";
+            return null;
+        }
+
+        // With the camera scrcpy turns both off, whatever they say.
+        if (!camera && (keyboard == "aoa" || mouse == "aoa"))
+            return "on Windows, 'aoa' for the keyboard or the mouse only works in OTG mode. 'uhid' does the same without it.";
+        if (rbReadOnly.Checked)
+        {
+            string with = Checked(cbShowTouches, cbStayAwake, cbTurnScreenOff, cbPowerOffOnClose, cbKeepActive);
+            if (with == null && HasText(txtStartApp)) with = "Start app";
+            if (with != null) return "'Read-only' sends nothing to the phone, so it cannot be used with '" + with + "'.";
+            if (noVideo && noAudio) return "with 'Read-only' and neither video nor audio there is nothing left to do.";
+        }
+
+        if (camera)
+        {
+            if (noVideo) return "the camera is chosen as the source, but the video is neither shown nor recorded.";
+            if (HasText(txtNewDisplay) || (displayId != "" && displayId != "0"))
+                return "the camera and a display cannot be shown at the same time. Clear the display on the 'Window' tab.";
+            if (HasText(txtCameraSize) && (HasText(txtMaxSize) || HasText(txtCameraAr)))
+                return "the camera 'Size' already sets the resolution: clear 'Max size' and 'Aspect ratio' on the 'Video' tab.";
+            if (cbCameraHighSpeed.Checked && !HasText(txtCameraFps))
+                return "'High speed' needs the camera 'FPS' to be filled in.";
+        }
+        else
+        {
+            if (HasText(txtNewDisplay) && noVideo) return "a new display needs the video to be shown or recorded.";
+            if (mouse == "sdk" && noPlayback) return "the 'sdk' mouse needs the image on the PC. Choose 'uhid' or leave it by default.";
+        }
+
+        if (cbAudioDup.Checked)
+        {
+            string source = ComboValue(cmbAudioSource);
+            if (noAudio) return "'Duplicate audio' cannot be used without audio.";
+            if (source != "playback" && (source != "" || camera))
+                return "'Duplicate audio' only works with the 'playback' audio source.";
+        }
+
+        if (!recording) return null;
+        if (noVideo && noAudio) return "there is neither video nor audio to record.";
+        string format = ComboValue(cmbRecordFormat);
+        if (format == "") format = "mp4";
+        if (format != "mp4" && format != "mkv" && !noVideo)
+            return "'" + format + "' only holds audio. Turn on 'No video' on the 'Video' tab, or choose mp4 or mkv.";
+        string needs = format == "wav" ? "raw" : format == "opus" || format == "aac" || format == "flac" ? format : null;
+        if (needs != null && (audioCodec == "" ? "opus" : audioCodec) != needs)
+            return "a '" + format + "' file needs the '" + needs + "' codec. Choose it on the 'Audio' tab.";
+        if ((format == "mp4" || format == "m4a") && audioCodec == "raw" && !noAudio)
+            return "'" + format + "' cannot hold 'raw' audio. Choose " + (format == "mp4" ? "mkv" : "mka or wav") + " as the recording format.";
+        if (format == "mp4" && videoCodec == "vp8" && !noVideo)
+            return "'mp4' cannot hold 'vp8' video. Choose mkv as the recording format.";
+
+        return null;
+    }
+
+    // The caption of the first of these that is on, or null.
+    private static string Checked(params ButtonBase[] options)
+    {
+        foreach (var o in options)
+        {
+            var check = o as CheckBox;
+            var radio = o as RadioButton;
+            if ((check != null && check.Checked) || (radio != null && radio.Checked)) return o.Text;
+        }
         return null;
     }
 
@@ -1100,33 +1268,158 @@ public class LauncherForm : Form
 
             string flags = BuildFlags();
             Log("Launching: scrcpy " + flags);
-            var psi = new ProcessStartInfo("scrcpy", flags) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetTempPath() };
-            Process.Start(psi);
+            var psi = new ProcessStartInfo("scrcpy", flags)
+            {
+                UseShellExecute = false,
+                // A console of its own without a window: Stop sends Ctrl+C through it.
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+                WorkingDirectory = Path.GetTempPath()
+            };
+            var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
+            DataReceivedEventHandler toLog = (s, e) => { if (e.Data != null) OnUi(() => Log(e.Data)); };
+            p.OutputDataReceived += toLog;
+            p.ErrorDataReceived += toLog;
+            string file = recordingFile;
+            // The end is read from the process, not from its output: an adb server started by
+            // scrcpy keeps that open for as long as it lives.
+            p.Exited += (s, e) => OnUi(() => Ended(p, file));
+            session = p;
+            p.Start();
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+            ShowStatus();
         }
         catch (Exception ex)
         {
+            session = null;
             Log("ERROR starting scrcpy: " + ex.Message);
         }
     }
 
-    private void Stop()
+    // From another thread to the interface, unless the window is already gone.
+    private void OnUi(Action action)
     {
-        bool running = Process.GetProcessesByName("scrcpy").Length > 0;
-        if (!running)
-        {
-            Log("scrcpy was not running.");
-            return;
-        }
-        Log(RunCommandSync("taskkill", "/IM scrcpy.exe /F"));
-        RefreshStatus();
+        try { BeginInvoke(action); }
+        catch (InvalidOperationException) { }
     }
 
-    private void RestartAdb()
+    private async void Ended(Process p, string file)
+    {
+        // The last lines may still be on their way.
+        await Task.Delay(300);
+        int code = p.ExitCode;
+        if (session == p) session = null;
+        p.Dispose();
+        Log(code == 0 ? "scrcpy closed." : code == 2 ? "scrcpy closed: the phone was disconnected." : "scrcpy ended with an error (code " + code + "). What it said is above.");
+        if (file != null && File.Exists(file)) Log("Recorded: " + file);
+        if (!IsDisposed) ShowStatus();
+    }
+
+    private static bool Alive(Process p)
+    {
+        try { return !p.HasExited; }
+        catch { return false; }
+    }
+
+    // scrcpy closes by itself when asked, and only then is the recorded file readable: an
+    // mp4 cut short has no index. Force is the last resort, and only on a second press.
+    private async Task Stop()
+    {
+        Process target = null;
+        bool own = session != null && Alive(session);
+        // A handle of its own: Ended lets go of the session's as soon as it finishes.
+        if (own)
+        {
+            try { target = Process.GetProcessById(session.Id); }
+            catch (ArgumentException) { return; }   // it has just finished, and Ended says so
+        }
+        else
+        {
+            Process[] others = Process.GetProcessesByName("scrcpy");
+            if (others.Length == 0)
+            {
+                Log("scrcpy was not running.");
+                ShowStatus();
+                return;
+            }
+            target = others[0];
+            if (target.Id != stopAskedFor && MessageBox.Show(this,
+                    "The scrcpy that is running was not started from this window. Close it?",
+                    "Speculum", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        }
+
+        if (target.Id == stopAskedFor)
+        {
+            stopAskedFor = 0;
+            Log("Forcing scrcpy to close...");
+            try { target.Kill(); }
+            catch (Exception ex) { Log("ERROR closing scrcpy: " + ex.Message); }
+        }
+        else
+        {
+            Log("Closing scrcpy...");
+            int id = target.Id;
+            // Start too: what is launched while this window ignores Ctrl+C would ignore it as well.
+            btnStop.Enabled = false;
+            btnStart.Enabled = false;
+            bool closed = await Task.Run(() => AskToClose(target, own) && target.WaitForExit(10000));
+            if (IsDisposed) return;
+            if (!closed && Alive(target))
+            {
+                stopAskedFor = id;
+                Log("scrcpy has not closed. Press 'Stop scrcpy' again to force it: a recording in progress would be left unreadable.");
+            }
+        }
+        // Ours says it when it ends.
+        if (!own)
+        {
+            if (!Alive(target)) Log("scrcpy closed.");
+            ShowStatus();
+        }
+    }
+
+    // One started elsewhere may share its console with a terminal, so its window goes first.
+    private static bool AskToClose(Process p, bool own)
+    {
+        try
+        {
+            if (!own && p.CloseMainWindow()) return true;
+            FreeConsole();
+            // One that has just started may not have its console ready yet.
+            bool attached = AttachConsole((uint)p.Id);
+            for (int i = 0; !attached && i < 10 && Alive(p); i++)
+            {
+                System.Threading.Thread.Sleep(200);
+                attached = AttachConsole((uint)p.Id);
+            }
+            if (!attached) return p.CloseMainWindow();
+            try
+            {
+                // This window is attached to the same console now: without this it would close too.
+                SetConsoleCtrlHandler(IntPtr.Zero, true);
+                return GenerateConsoleCtrlEvent(0, 0);
+            }
+            finally
+            {
+                FreeConsole();
+                // The signal arrives on a thread of its own, a little later.
+                System.Threading.Thread.Sleep(500);
+                SetConsoleCtrlHandler(IntPtr.Zero, false);
+            }
+        }
+        catch { return false; }
+    }
+
+    private async Task RestartAdb()
     {
         Log("Restarting the adb server...");
-        Log(RunCommandSync("adb", "kill-server"));
-        Log(RunCommandSync("adb", "start-server"));
-        RefreshStatus();
+        Log(await RunCommand("adb", "kill-server"));
+        Log(await RunCommand("adb", "start-server"));
+        await RefreshStatus();
     }
 
     // On exit, the adb server is only stopped if this session started it and no scrcpy is
@@ -1140,13 +1433,12 @@ public class LauncherForm : Form
         try { RunCommandSync("adb", "kill-server", 5000); } catch { }
     }
 
-    private void StopAdb()
+    private async Task StopAdb()
     {
         Log("Stopping the adb server...");
-        Log(RunCommandSync("adb", "kill-server"));
+        Log(await RunCommand("adb", "kill-server"));
         Log("adb server stopped. Note: it will restart on its own as soon as any adb or scrcpy action runs (including 'Refresh').");
-        bool running = Process.GetProcessesByName("adb").Length > 0;
-        lblStatus.Text = "scrcpy: " + (Process.GetProcessesByName("scrcpy").Length > 0 ? "RUNNING" : "stopped") + " | adb: " + (running ? "up" : "down");
+        ShowStatus();
     }
 
     // Only local network IPs are of any use: to connect over WiFi the PC has to be able to
@@ -1169,9 +1461,9 @@ public class LauncherForm : Form
     // all of them are checked. The name varies with the modem vendor (rmnet on Qualcomm,
     // ccmni on MediaTek...), so a list of names is not enough: the IP is also required to
     // be a local network one.
-    private string GetPhoneIp()
+    private async Task<string> GetPhoneIp()
     {
-        string output = RunCommandSync("adb", "shell ip -f inet addr show wlan0");
+        string output = await RunCommand("adb", "-d shell ip -f inet addr show wlan0");
         Match m = Regex.Match(output, @"inet (\d+\.\d+\.\d+\.\d+)/");
         if (m.Success && IsLocalNetworkIp(m.Groups[1].Value))
         {
@@ -1180,7 +1472,7 @@ public class LauncherForm : Form
         }
 
         Log("wlan0 gives no local network IP; checking the remaining interfaces...");
-        output = RunCommandSync("adb", "shell ip -f inet addr show");
+        output = await RunCommand("adb", "-d shell ip -f inet addr show");
 
         string rejected = "";
         foreach (Match c in Regex.Matches(output, @"inet (\d+\.\d+\.\d+\.\d+)/\d+([^\r\n]*)"))
@@ -1210,14 +1502,22 @@ public class LauncherForm : Form
         return null;
     }
 
-    private void ConnectWifi()
+    private async Task ConnectWifi()
     {
         Log("Switching the phone to TCP/IP mode (it must be connected over USB)...");
-        Log(RunCommandSync("adb", "tcpip 5555"));
+        // -d: the one on the cable, also when another is already connected over WiFi.
+        string answer = await RunCommand("adb", "-d tcpip 5555");
+        Log(answer);
+        if (!answer.Contains("restarting in TCP mode"))
+        {
+            Log("The phone could not be switched. Check that it is the only one connected over USB");
+            Log("and that it accepts debugging from this PC.");
+            return;
+        }
 
-        System.Threading.Thread.Sleep(1500);
+        await Task.Delay(1500);
 
-        string ip = GetPhoneIp();
+        string ip = await GetPhoneIp();
         if (ip == null)
         {
             Log("Could not get the phone IP. Check that it is connected over USB");
@@ -1225,9 +1525,20 @@ public class LauncherForm : Form
             return;
         }
         Log("Phone IP: " + ip);
-        Log(RunCommandSync("adb", "connect " + ip + ":5555"));
-        rbWifi.Checked = true;
-        RefreshStatus();
+        answer = await RunCommand("adb", "connect " + ip + ":5555");
+        Log(answer);
+        // adb ends well even when it cannot connect: only its text says it.
+        if (Regex.IsMatch(answer, @"^(already )?connected to ", RegexOptions.Multiline))
+        {
+            rbWifi.Checked = true;
+            Log("Paired. The cable can be unplugged.");
+        }
+        else
+        {
+            Log("Could not connect over WiFi, so the connection stays as it was. Check that the phone");
+            Log("and this PC are on the same network, and that no VPN is taking that traffic.");
+        }
+        await RefreshStatus();
     }
 
     private void OpenRecordingsFolder()
@@ -1237,7 +1548,7 @@ public class LauncherForm : Form
         Process.Start("explorer.exe", dir);
     }
 
-    private void RunTool()
+    private async Task RunTool()
     {
         string args;
         switch (cmbTools.SelectedItem.ToString())
@@ -1251,21 +1562,25 @@ public class LauncherForm : Form
             default: args = "-v"; break;
         }
         Log("Running: scrcpy " + args);
-        Log(RunCommandSync("scrcpy", args, 30000));
+        Log(await RunCommand("scrcpy", args, 30000));
     }
 
-    private void RefreshStatus()
+    private void ShowStatus()
+    {
+        lblStatus.Text = "scrcpy: " + (Process.GetProcessesByName("scrcpy").Length > 0 ? "RUNNING" : "stopped")
+                       + " | adb: " + (Process.GetProcessesByName("adb").Length > 0 ? "up" : "down");
+    }
+
+    private async Task RefreshStatus()
     {
         if (!CheckDependencies())
         {
             lblStatus.Text = "scrcpy: NOT INSTALLED — see the log";
             return;
         }
-        bool scrcpyRunning = Process.GetProcessesByName("scrcpy").Length > 0;
         Log("--- Devices ---");
-        Log(RunCommandSync("adb", "devices -l"));
-        bool adbRunning = Process.GetProcessesByName("adb").Length > 0;
-        lblStatus.Text = "scrcpy: " + (scrcpyRunning ? "RUNNING" : "stopped") + " | adb: " + (adbRunning ? "up" : "down");
+        Log(await RunCommand("adb", "devices -l"));
+        if (!IsDisposed) ShowStatus();
     }
 
     [STAThread]

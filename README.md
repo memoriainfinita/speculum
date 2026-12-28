@@ -42,6 +42,9 @@ press every time: **Start / Stop scrcpy**, the current status, and a **Refresh**
 with the log underneath — small by default, and draggable by its divider when something
 needs reading. Launching a mirror never requires opening a tab at all.
 
+What scrcpy says while it runs goes to the log, errors and FPS counter included. Options it
+does not accept together are caught before launching, with the reason and what to change.
+
 Every control has an explanation on hover — what it actually does, when you would want it,
 and the caveat if there is one — ending with the scrcpy flag it maps to, so the interface
 can be matched against scrcpy's own documentation. Text fields also show an example inside
@@ -66,9 +69,9 @@ size, bitrate, max fps, crop and orientation.
 The camera settings live on this tab, in a group under the source they depend on: id or
 facing, resolution, fps, aspect ratio, zoom, high speed mode and the torch. Filling in any
 of them switches the source to `camera` automatically and says so in the log — otherwise
-scrcpy would ignore them without a word. To find out which resolutions your phone supports,
-use **Ask scrcpy** on the Control and other tab. There is no touch control from a camera:
-scrcpy captures video, not the screen.
+scrcpy would refuse them. To find out which resolutions your phone supports, use **Ask
+scrcpy** on the Control and other tab. There is no touch control from a camera: scrcpy
+captures video, not the screen.
 
 ![Video tab: video settings and, below them, the camera group they depend on](docs/tab-video.png)
 
@@ -95,8 +98,10 @@ new virtual display, or mirror a specific display by its id.
 ### Recording
 
 Record the session to a file, its format and rotation, and a time limit that stops the
-session on its own. Files are named with the date and time and go to the `Recordings`
-folder next to the `.exe`, and the button on this tab opens it.
+session on its own. **Stop scrcpy** asks scrcpy to close, so the file is finished properly;
+only if it does not answer does a second press force it, which leaves an mp4 unreadable.
+Files are named with the date and time, with the extension of their format, and go to the
+`Recordings` folder next to the `.exe`, and the button on this tab opens it.
 
 ![Recording tab: record the session, format, orientation, time limit and the Recordings folder button](docs/tab-recording.png)
 
@@ -129,6 +134,8 @@ for any scrcpy flag not covered by the interface, typed exactly as you would in 
   a scrcpy problem. If you are on a 5GHz network, try the 2.4GHz one (slower but longer
   range), or move closer to the router. You can also lower the bitrate/resolution on the
   Video tab so it copes better with a poor signal.
+- **scrcpy closes right after starting**: the reason is in the log. Raise the verbosity on the
+  Control and other tab for more detail.
 - **You can see the screen but cannot touch anything**: on Xiaomi/HyperOS/MIUI phones,
   enable "USB debugging (security settings)" in Developer options as well as plain USB
   debugging.

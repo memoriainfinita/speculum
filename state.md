@@ -20,7 +20,7 @@ removed and how.
 
 The interface was reorganised on 2026-08-29 — six tabs by subject, only the everyday action
 left outside them, and a tooltip on every control naming the flag it maps to. Current
-release is `v1.2.1`, which matches the source. Earlier releases are left as they are, since
+release is `v1.3.0`, which matches the source. Earlier releases are left as they are, since
 their notes describe the binaries actually attached to them: `v1.2.0` has the reorganised
 interface before the tooltip pass, `v1.1.0` the four-tab English build, `v1.0.0` the
 Spanish one.
@@ -38,9 +38,9 @@ versioned always, in public repos and after a project is finished too, on the co
 that it carries nothing personal or local. The copy of the last committed version stays in
 `.archive/` as `state-2026-08-29-pre-untrack.md`.
 
-The `Speculum.exe` in this folder was checked to be the exact binary attached to `v1.2.1`:
-SHA256 `230CE851...D7CE3FEE`, 98,816 bytes, the same digest GitHub reports for the asset
-(`gh api repos/memoriainfinita/speculum/releases/tags/v1.2.1 --jq '.assets[].digest'`).
+The `Speculum.exe` in this folder was checked to be the exact binary attached to `v1.3.0`:
+SHA256 `FA880588...D3311052`, 122,368 bytes, the same digest GitHub reports for the asset
+(`gh api repos/memoriainfinita/speculum/releases/tags/v1.3.0 --jq '.assets[].digest'`).
 Worth repeating before trusting the local copy, and worth knowing what it does not say:
 `csc.exe` builds are not reproducible, so a rebuild from the same source will not match
 that hash either. The check tells you whether this is still the released binary, not
@@ -53,6 +53,25 @@ Android 15 device, which is what makes the interface naming below relevant.
 Verified against that real scrcpy 4.1, not against documentation: the 20 flags added do
 exist, and the 30 long and 12 short flags the app already used are still valid — none has
 been renamed or withdrawn.
+
+**`v1.3.0` released on 2026-12-28**, after an audit. What changed:
+
+- Stop asks scrcpy to close with Ctrl+C and forces it only on a second press. It used to be
+  `taskkill /F`, which left a recorded mp4 without its index and closed any other scrcpy
+- What scrcpy prints reaches the log, and the status follows it when it closes by itself
+- `BlockingReason()` covers the combinations scrcpy refuses. It follows the validation in
+  scrcpy's own `app/src/cli.c`, read for 4.1 and 5.2
+- The recording is named after its format, and format and rotation are only sent with one;
+  the `flip` rotations are gone, since scrcpy refuses them for a recording
+- Free text goes quoted, so `?VLC for Android` works
+- Pairing talks to the phone on the cable (`-d`) and only switches to WiFi if it connected
+- "Clear every option" clears recording, touches, screen awake and the window mode too
+- adb and the questions to scrcpy run outside the interface thread
+
+Checked with stand-ins for scrcpy and adb (clean close, one that ignores it, an mp4 recorded
+by ffmpeg that stays readable, pairing that fails), and 260 random combinations of options
+against the real scrcpy 4.1, none refused by it that the app let through. **Not checked with a
+phone:** none was connected.
 
 ## What it is
 A Windows desktop tool that wraps [scrcpy](https://github.com/Genymobile/scrcpy) (Android
@@ -206,6 +225,15 @@ inside it (e.g. "8M"), so no flag has to be typed from memory.
   the log; if the rename fails it says where the old sessions are instead of losing them
   silently.
 
+- **Stop goes through the console, not the window**: scrcpy starts with `CreateNoWindow`, which
+  still gives it a console, and Speculum attaches to it to send Ctrl+C (`AskToClose`). It is the
+  way scrcpy documents for closing cleanly on Windows, and the only one that reaches a session
+  without a window. While it is attached Speculum ignores Ctrl+C, and a child inherits that, so
+  Start is disabled meanwhile. A scrcpy started elsewhere is asked through its window first,
+  after a question: its console may be shared with a terminal.
+- **`Exited`, not the end of the output, says that scrcpy ended**: an adb server started by
+  scrcpy inherits its output and keeps it open for as long as it lives.
+
 ## Relevant debugging context (in case it comes back)
 - There was a WiFi connection problem that was **not scrcpy's**: Tailscale had installed a
   route capturing the traffic towards the local subnet and sending it through the VPN tunnel
@@ -225,7 +253,7 @@ inside it (e.g. "8M"), so no flag has to be typed from memory.
 
 ### Open
 
-Nothing outstanding.
+- [ ] With a phone, on `v1.3.0`: record, stop and play the file; pair over WiFi
 
 ### Done
 
